@@ -306,6 +306,49 @@ void CheckHostMemoryCma() {
   assert(no_cma && Fit(full, *no_cma, cache, 4, 262144).step == FitStep::kRequested);  // the test machine: as before
 }
 
+// Kernels 7.x list the amdgpu TTM page pool of freed GPU buffers as GPUReclaim. MemAvailable leaves it out, but the next
+// GPU allocation takes pages from it first, so the reader credits it. The counter can be wrong, so the credit is also
+// limited by the memory that no other meminfo line accounts for, and the sum stays within MemTotal.
+void CheckHostMemoryGpuReclaim() {
+  // Meminfo(): MemTotal 131156752 kB, MemFree 11017780 kB, Cached 1948760 kB; the rest is 118,190,212 kB (112.7 GiB).
+  const std::string base = Meminfo(41943040, std::nullopt);  // MemAvailable 40 GiB
+  assert(HostMemoryFromMeminfo(base) == 41943040ull * 1024);
+  assert(HostMemoryFromMeminfo(base + "GPUActive: 1024 kB\nGPUReclaim: 31457280 kB\n") ==
+         (41943040ull + 31457280) * 1024);
+  assert(HostMemoryFromMeminfo(base + "GPUReclaim: 0 kB\n") == 41943040ull * 1024);  // an idle pool
+  // CMA is still taken off.
+  assert(HostMemoryFromMeminfo(Meminfo(41943040, 9437184) + "GPUReclaim: 31457280 kB\n") ==
+         (41943040ull - 9437184 + 31457280) * 1024);
+  // The sum stays within MemTotal, and a counter above MemTotal (seen: 296,884,436 kB on a 123 GiB host) is cut to the rest.
+  assert(HostMemoryFromMeminfo(base + "GPUReclaim: 104857600 kB\n") == 131156752ull * 1024);
+  const std::string seen =
+      "MemTotal: 129451432 kB\nMemFree: 60215928 kB\nMemAvailable: 61401508 kB\nBuffers: 0 kB\nCached: 7615768 kB\n"
+      "AnonPages: 99784 kB\nGPUActive: 0 kB\nGPUReclaim: 296884436 kB\n";
+  const uint64_t rest_kb = 129451432ull - 60215928 - 7615768 - 99784;  // 61,519,952 kB
+  assert(HostMemoryFromMeminfo(seen) == (61401508ull + rest_kb) * 1024);
+  // A GPU program that runs holds memory that is in the rest and in no line. The kernel then reports a pool of 0
+  // (seen: GPUReclaim 0, MemAvailable 57 GiB, 58 GiB held by the program), so nothing is credited.
+  const std::string busy = "MemTotal: 129451432 kB\nMemFree: 9126912 kB\nMemAvailable: 59768832 kB\nCached: 57016320 kB\n"
+                           "AnonPages: 1677721 kB\nGPUActive: 314572 kB\nGPUReclaim: 0 kB\n";
+  assert(HostMemoryFromMeminfo(busy) == 59768832ull * 1024);
+  // No credit when a line that the rest needs is missing or bad. The old lines keep their meaning.
+  assert(HostMemoryFromMeminfo("MemTotal: 134217728 kB\nMemAvailable: 41943040 kB\nGPUReclaim: 31457280 kB\n") ==
+         41943040ull * 1024);
+  assert(HostMemoryFromMeminfo(base + "Slab: x kB\nGPUReclaim: 31457280 kB\n") == 41943040ull * 1024);
+  assert(!HostMemoryFromMeminfo(base + "GPUReclaim: x kB\n"));  // a bad line: no number
+  assert(!HostMemoryFromMeminfo(base + "GPUReclaim: 9 KiB\n"));
+  assert(!HostMemoryFromMeminfo(base + "GPUReclaim: 18446744073709551615 kB\n"));
+  // The start fit: the default layout needs more than MemAvailable alone shows, and fits with the pool credited.
+  const Pack full;
+  const uint64_t cache = 9700 * MiB;
+  const uint64_t exact = kAdmissionReserve + full.Charge(4, 262144).new_states_bytes + cache;
+  const uint64_t pool_kb = exact / 1024 / 2;
+  const auto without = HostMemoryFromMeminfo(Meminfo(exact / 1024 / 2, std::nullopt));
+  const auto with = HostMemoryFromMeminfo(Meminfo(exact / 1024 / 2, std::nullopt) + "GPUReclaim: " + std::to_string(pool_kb + 1024) + " kB\n");
+  assert(without && Fit(full, *without, cache, 4, 262144).step != FitStep::kRequested);
+  assert(with && Fit(full, *with, cache, 4, 262144).step == FitStep::kRequested);
+}
+
 void CheckFitStreams() {
   // Step 2: no budget at or above the floor fits 4 slots; 3 slots at the same --ctx do. The budget then takes the
   // largest value that fits 3 slots, up to the request.
@@ -631,7 +674,7 @@ int main() {
   for (void (*check)() : {CheckFormat, CheckPredicate, CheckReserveChangesTheCheck, CheckReserveFlag, CheckReserveParts,
                           CheckMtpStepFollowsReserve, CheckMtpRefusalText,
                           CheckFitRequested, CheckFitCache, CheckFitStreams, CheckFitContext, CheckFitRefused,
-                          CheckFitOrder, CheckFitMargin, CheckFitRefusalNote, CheckHostMemoryCma}) {
+                          CheckFitOrder, CheckFitMargin, CheckFitRefusalNote, CheckHostMemoryCma, CheckHostMemoryGpuReclaim}) {
     assert(AdmissionReserveBytes() == kAdmissionReserve);
     check();
     assert(AdmissionReserveBytes() == kAdmissionReserve);

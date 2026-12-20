@@ -29,23 +29,52 @@ class AdmissionRefused : public std::runtime_error {
 // the Kexec HandOver scratch as CMA (7 to 13 GiB on a 128 GB machine), and a long prefill there ended in a global
 // OOM kill. No CmaFree line (a kernel without CMA) counts as 0. A malformed MemAvailable or CmaFree line: no number.
 // Not counted: page cache inside CMA pages, which MemAvailable shows as reclaimable.
+// Credited: the amdgpu TTM page pool of freed GPU buffers (kernels 7.x, GPUReclaim). The kernel keeps it out of
+// MemAvailable, but the next GPU allocation takes pages from it first, so a start right after another GPU process ended
+// would be refused for memory that is free. The counter is not always right (a host with 123 GiB showed 283 GiB), so the
+// credit is the smaller of GPUReclaim and the memory that no other /proc/meminfo line accounts for (MemTotal less
+// MemFree, the page cache, slab, anonymous pages and the other kernel lines). That rest holds the pool and the memory
+// of running GPU programs, so it can only be larger than the pool. A missing GPUReclaim line, a missing or malformed
+// line that the rest needs, or GPUReclaim 0 gives no credit. A malformed GPUReclaim line gives no number, like CmaFree.
 inline std::optional<uint64_t> HostMemoryFromMeminfo(const std::string& text) {
-  std::optional<uint64_t> available;
-  uint64_t cma_free = 0;
+  static constexpr const char* kRestKeys[] = {"MemFree:",    "Buffers:",    "Cached:",   "SwapCached:", "Slab:",
+                                              "AnonPages:",  "KernelStack:", "PageTables:", "Percpu:",   "VmallocUsed:",
+                                              "Hugetlb:",    "GPUActive:"};
+  std::optional<uint64_t> available, total;
+  uint64_t cma_free = 0, gpu_reclaim = 0, accounted = 0;
+  bool rest_ok = true, has_free = false, has_cached = false;
   std::istringstream file(text);
   for (std::string line; std::getline(file, line);) {
-    const bool is_available = line.starts_with("MemAvailable:"), is_cma = line.starts_with("CmaFree:");
-    if (!is_available && !is_cma) continue;
+    const bool is_available = line.starts_with("MemAvailable:"), is_cma = line.starts_with("CmaFree:"),
+               is_reclaim = line.starts_with("GPUReclaim:"), is_total = line.starts_with("MemTotal:");
+    bool is_rest = false;
+    for (const char* key : kRestKeys) is_rest = is_rest || line.starts_with(key);
+    if (!is_available && !is_cma && !is_reclaim && !is_total && !is_rest) continue;
     std::istringstream input(line);
     std::string key, unit, extra;
     uint64_t kib;
-    if (!(input >> key >> kib >> unit) || unit != "kB" || input >> extra ||
-        kib > UINT64_MAX / 1024) return std::nullopt;
+    const bool well_formed = (input >> key >> kib >> unit) && unit == "kB" && !(input >> extra) && kib <= UINT64_MAX / 1024;
+    if (is_rest || is_total) {
+      if (!well_formed) { rest_ok = false; continue; }  // no credit, but the old lines keep their meaning
+      if (is_total) total = kib * 1024;
+      else {
+        accounted += kib * 1024;
+        has_free = has_free || key == "MemFree:";
+        has_cached = has_cached || key == "Cached:";
+      }
+      continue;
+    }
+    if (!well_formed) return std::nullopt;
     if (is_available) available = kib * 1024;
+    else if (is_reclaim) gpu_reclaim = kib * 1024;
     else cma_free = kib * 1024;
   }
   if (!available) return std::nullopt;
-  return *available > cma_free ? *available - cma_free : 0;
+  const uint64_t free = *available > cma_free ? *available - cma_free : 0;
+  uint64_t credit = 0;
+  if (rest_ok && has_free && has_cached && total && *total > accounted) credit = std::min(gpu_reclaim, *total - accounted);
+  const uint64_t credited = free > UINT64_MAX - credit ? UINT64_MAX : free + credit;
+  return total && credited > *total ? *total : credited;
 }
 
 inline std::optional<uint64_t> AvailableHostMemory() {

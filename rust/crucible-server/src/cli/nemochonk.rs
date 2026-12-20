@@ -277,56 +277,30 @@ impl Admission<'_> {
 }
 
 /// Mirror HostMemoryFromMeminfo in engine/runtime/batch_admission.h. Linux includes free CMA
-/// pages in MemAvailable, but pinned host and GPU allocations cannot use these pages.
-/// Kernels 7.x list the amdgpu TTM page pool of freed GPU buffers as `GPUReclaim`. It is not part of MemAvailable, but the
-/// next GPU allocation takes pages from it first. The counter is not always right, so the credit is the smaller of
-/// GPUReclaim and the memory that no other line accounts for, and the sum never exceeds MemTotal. A missing or bad line
-/// that the rest needs gives no credit; a bad GPUReclaim line is an error, like CmaFree.
+/// pages in MemAvailable, but pinned host and GPU allocations cannot use these pages. The credit of the GPU page pool
+/// (`GPUReclaim`, bounded by the memory that no other line accounts for) is added as in `uma_fit::parse_meminfo`; the sum
+/// never exceeds MemTotal. A bad GPUReclaim line is an error, like CmaFree.
 pub fn host_from_meminfo(text: &str) -> Result<HostMemory, String> {
-    const REST: [&str; 12] = [
-        "MemFree:", "Buffers:", "Cached:", "SwapCached:", "Slab:", "AnonPages:", "KernelStack:", "PageTables:", "Percpu:",
-        "VmallocUsed:", "Hugetlb:", "GPUActive:",
-    ];
-    let (mut total, mut available, mut cma, mut reclaim) = (None, None, None, None);
-    let (mut accounted, mut rest_ok, mut has_free, mut has_cached) = (0u64, true, false, false);
+    let (mut total, mut available, mut cma) = (None, None, None);
     for line in text.lines() {
         let mut columns = line.split_ascii_whitespace();
-        let name = columns.next();
-        let kb = columns.next().and_then(|s| s.parse::<u64>().ok()).filter(|v| v.checked_mul(1024).is_some());
-        let well_formed = kb.is_some() && columns.next() == Some("kB") && columns.next().is_none();
-        match name {
-            Some(n) if REST.contains(&n) => {
-                match kb {
-                    Some(v) if well_formed => {
-                        accounted = accounted.saturating_add(v);
-                        has_free |= n == "MemFree:";
-                        has_cached |= n == "Cached:";
-                    }
-                    _ => rest_ok = false,
-                }
-                continue;
-            }
-            Some("MemTotal:") if !well_formed => rest_ok = false,
-            _ => {}
-        }
-        let field = match name {
-            Some("MemTotal:") if well_formed => &mut total,
+        let field = match columns.next() {
+            Some("MemTotal:") => &mut total,
             Some("MemAvailable:") => &mut available,
             Some("CmaFree:") => &mut cma,
-            Some("GPUReclaim:") => &mut reclaim,
             _ => continue,
         };
-        if !well_formed || field.is_some() {
+        let kb = columns.next().and_then(|s| s.parse::<u64>().ok()).filter(|v| v.checked_mul(1024).is_some());
+        if kb.is_none() || columns.next() != Some("kB") || columns.next().is_some() || field.is_some() {
             return Err("NemoChonk: invalid memory count in /proc/meminfo".into());
         }
         *field = kb;
     }
-    let free = available.ok_or("NemoChonk: missing MemAvailable")?.saturating_sub(cma.unwrap_or(0));
-    let credit = match total {
-        Some(t) if rest_ok && has_free && has_cached && t > accounted => reclaim.unwrap_or(0).min(t - accounted),
-        _ => 0,
-    };
-    let free = free.saturating_add(credit);
+    let credit = super::uma_fit::gpu_reclaim_credit_kb(text).map_err(|msg| format!("NemoChonk: {msg}"))?;
+    let free = available
+        .ok_or("NemoChonk: missing MemAvailable")?
+        .saturating_sub(cma.unwrap_or(0))
+        .saturating_add(credit);
     let free = total.map_or(free, |t| free.min(t));
     Ok(HostMemory {
         mem_total_kb: total,
